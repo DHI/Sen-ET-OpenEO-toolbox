@@ -1,6 +1,7 @@
 import datetime
 import importlib.resources as pkg_resources
 import json
+import math
 from pathlib import Path
 from typing import List
 
@@ -52,3 +53,33 @@ def read_area_date_info(dir: str | Path) -> dict:
         date = None
     bbox = data["bbox"]
     return date, bbox
+
+
+def pad_bbox(bbox: List, min_area_km2: float = 2500) -> List:
+    """Pad a bbox [west, south, east, north] (degrees) equally on all sides so that it covers
+    at least min_area_km2. Returns the bbox unchanged if it is already large enough."""
+    earth_radius_km = 6371.0088
+
+    def area_km2(west, south, east, north):
+        return (earth_radius_km ** 2 * math.radians(east - west)
+                * (math.sin(math.radians(north)) - math.sin(math.radians(south))))
+
+    west, south, east, north = bbox
+    if area_km2(west, south, east, north) >= min_area_km2:
+        return list(bbox)
+
+    # Padding (km) on each side so that (width + 2 * pad) * (height + 2 * pad) = min_area_km2
+    km_per_deg_lat = math.radians(earth_radius_km)
+    km_per_deg_lon = km_per_deg_lat * math.cos(math.radians((south + north) / 2))
+    width = (east - west) * km_per_deg_lon
+    height = (north - south) * km_per_deg_lat
+    pad = (-(width + height) + math.sqrt((width + height) ** 2 - 4 * (width * height - min_area_km2))) / 4
+
+    # Convert to degrees and grow slightly if needed, since the scale of a degree of longitude
+    # varies with latitude
+    while True:
+        padded = [west - pad / km_per_deg_lon, south - pad / km_per_deg_lat,
+                  east + pad / km_per_deg_lon, north + pad / km_per_deg_lat]
+        if area_km2(*padded) >= min_area_km2:
+            return padded
+        pad *= 1.001

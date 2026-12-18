@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import time
 from typing import List, Tuple
+from urllib.parse import urlparse
 
 import openeo
+from openeo import MultiResult
 
 import numpy as np
 from shapely.geometry import box
@@ -30,6 +32,7 @@ def wait_and_download(job, path, max_wait=6000, poll_interval=10):
     """
     Wait for an OpenEO job to finish and download the result.
     Retries if result is not immediately ready after finishing.
+    For jobs with several outputs, path is a dict {filename_prefix: path}.
     """
     start_time = time.time()
 
@@ -45,7 +48,18 @@ def wait_and_download(job, path, max_wait=6000, poll_interval=10):
             # Try downloading with retry in case results aren't ready yet
             for retry in range(5):
                 try:
-                    job.get_results().download_file(path)
+                    if isinstance(path, dict):
+                        for asset in job.get_results().get_assets():
+                            key = asset.key if hasattr(asset, "key") else asset.name
+                            file_name = Path(urlparse(asset.href).path).name
+                            for prefix, asset_path in path.items():
+                                if key.startswith(prefix) or file_name.startswith(prefix):
+                                    asset.download(asset_path)
+                        missing = [str(p) for p in path.values() if not os.path.exists(p)]
+                        if missing:
+                            raise FileNotFoundError(f"Job results not downloaded: {missing}")
+                    else:
+                        job.get_results().download_file(path)
                     logging.info(f"Downloaded result for job {job.job_id} to {path}")
                     return
                 except openeo.rest.job.JobFailedException as e:
@@ -156,11 +170,22 @@ def collect_sentinel2_data(
     out_dir: str = "./data",
     sentinel2_search_range: int = 15,
     is_nrt: bool = False,
-    use_biopar_processor: bool = True
+    use_biopar_processor: bool = True,
+    large_bbox: List | Tuple = None,
 ):
+    """
+    Collect Sentinel-2 data in one openEO job with two outputs:
+    - s2_path: reflectance (and SCL) over large_bbox (bbox if not given), for LST sharpening
+    - s2_biophysical_path: SCL, sun zenith angle and BIOPAR products over bbox
+    Both are on the same grid, with the second one being a subset of the first.
+    """
+    if large_bbox is None:
+        large_bbox = bbox
 
     base_dir, aoi = get_scene_output_dir(out_dir, bbox, date, aoi_name)
+    large_aoi = dict(zip(["west", "south", "east", "north"], large_bbox))
     s2_path = Path(base_dir) / f"s2_{str(date).replace('-', '')}_data.nc"
+    s2_biophysical_path = Path(base_dir) / f"s2_{str(date).replace('-', '')}_biophysical.nc"
 
     # for jobs
     jobs = []
@@ -176,8 +201,6 @@ def collect_sentinel2_data(
         "B8A",
         "B11",
         "B12",
-        "SCL",
-        "sunZenithAngles",
     ]
 
     # The start date is included, end date is excluded in the collection search, which is why we
@@ -194,9 +217,15 @@ def collect_sentinel2_data(
         ]
     bbox_polygon = eval(to_geojson(box(*bbox)))
 
-    # Load Sentinel-2 cube and merge with Biopar
+    # Load Sentinel-2 reflectance over the large AOI
     s2_cube = connection.load_collection(
-        "SENTINEL2_L2A", spatial_extent=aoi, temporal_extent=time_window, bands=s2_bands
+        "SENTINEL2_L2A", spatial_extent=large_aoi, temporal_extent=time_window,
+        bands=s2_bands + ["SCL"]
+    )
+    # Load sun zenith angle over the AOI and merge with Biopar
+    biophysical_cube = connection.load_collection(
+        "SENTINEL2_L2A", spatial_extent=aoi, temporal_extent=time_window,
+        bands=["SCL", "sunZenithAngles"]
     )
 
     if use_biopar_processor:
@@ -214,34 +243,27 @@ def collect_sentinel2_data(
             connection, "CWC", time_window, bbox_polygon
         )
 
-        s2_cube = (
-            s2_cube.merge_cubes(lai)
+        biophysical_cube = (
+            biophysical_cube.merge_cubes(lai)
             .merge_cubes(ccc)
             .merge_cubes(cwc)
             .merge_cubes(fapar)
         )
 
-    # Apply cloud and shadow mask using SCL (keep only class 4 and 5 = vegetation/bare)
-    mask = ~((s2_cube.band("SCL") == 4) | (s2_cube.band("SCL") == 5))
-    masked = s2_cube.mask(mask)
+    # One reference grid for both outputs, cropped to the AOI for the biophysical parameters
+    reference_cube = get_s2_reference_cube(connection, large_aoi, date)
+    s2_warped = mask_composite_warp(s2_cube, reference_cube, date, is_nrt)
+    biophysical_warped = mask_composite_warp(biophysical_cube, reference_cube.filter_bbox(**aoi),
+                                             date, is_nrt)
 
-    if is_nrt:
-        # Reduce time dimension by selecting the last valid observation
-        s2_best_pixel = masked.reduce_dimension(dimension="t", reducer="last")
-    else:
-        # Perform linear interpolation between dates before and after the target date
-        s2_best_pixel = masked.apply_dimension(dimension="t", process="array_interpolate_linear")
-        s2_best_pixel = s2_best_pixel.filter_temporal(start_date=f"{date:%Y-%m-%d}",
-                                                      end_date=f"{date:%Y-%m-%d}")
-
-    # Resample to 20 m and warp to geographic projection
-    warped = s2_best_pixel.resample_cube_spatial(get_s2_reference_cube(connection, aoi, date),
-                                                 method="average")
-
-    if not os.path.exists(s2_path):
-        s2_job = warped.create_job(out_format="netcdf")
+    if not (os.path.exists(s2_path) and os.path.exists(s2_biophysical_path)):
+        s2_job = MultiResult([
+            s2_warped.save_result(format="netcdf", options={"filename_prefix": "reflectance"}),
+            biophysical_warped.save_result(format="netcdf",
+                                           options={"filename_prefix": "biophysical"}),
+        ]).create_job()
         s2_job.start()
-        jobs.append((s2_job, s2_path))
+        jobs.append((s2_job, {"reflectance": s2_path, "biophysical": s2_biophysical_path}))
     else:
         logging.info("Cached Sentinel 2 data found. Skipping download.")
 
@@ -251,7 +273,25 @@ def collect_sentinel2_data(
 
     logging.info("Sentinel-2 data prepared and saved.")
 
-    return s2_path
+    return s2_path, s2_biophysical_path
+
+
+def mask_composite_warp(cube, reference_cube, date, is_nrt):
+    # Apply cloud and shadow mask using SCL (keep only class 4 and 5 = vegetation/bare)
+    mask = ~((cube.band("SCL") == 4) | (cube.band("SCL") == 5))
+    masked = cube.mask(mask)
+
+    if is_nrt:
+        # Reduce time dimension by selecting the last valid observation
+        best_pixel = masked.reduce_dimension(dimension="t", reducer="last")
+    else:
+        # Perform linear interpolation between dates before and after the target date
+        best_pixel = masked.apply_dimension(dimension="t", process="array_interpolate_linear")
+        best_pixel = best_pixel.filter_temporal(start_date=f"{date:%Y-%m-%d}",
+                                                end_date=f"{date:%Y-%m-%d}")
+
+    # Resample to 20 m and warp to geographic projection
+    return best_pixel.resample_cube_spatial(reference_cube, method="average")
 
 
 # Reference cube has the spatial extent of the AOI and is resampled first to 20 m and then to

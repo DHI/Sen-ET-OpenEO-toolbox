@@ -290,6 +290,8 @@ def biopar_biophysical_params(s2_path, worldcover_path, out_dir: str | Path = No
     datestr = re.search(r"_(\d{8})_", s2_path.name).group(1)
 
     split_nc_to_tifs(s2_path, datestr)
+    # SCL, sun zenith angle and BIOPAR products over the (smaller) AOI
+    split_nc_to_tifs(Path(s2_path).parent / f"s2_{datestr}_biophysical.nc", datestr)
 
     lai_path = base_dir / f"{datestr}_LAI.tif"
     fapar_path = base_dir / f"{datestr}_FAPAR.tif"
